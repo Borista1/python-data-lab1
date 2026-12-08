@@ -41,39 +41,12 @@ def target_summary(df, target_col="population"):
 
 
 def build_time_series(df, target_col="population"):
-    """Шаг 4: Сбор динамики по периодам (1970-2022) с сохранением пустых периодов."""
-    census_years = [1970, 1980, 1990, 2000, 2010, 2015, 2020, 2022]
-    all_years = sorted(list(set(range(1970, 2025, 5)).union(census_years)))
-
-    rows = []
-    for y in all_years:
-        date_str = f"{y}-01-01"
-        col_name = f"{y}_population"
-        if col_name in df.columns:
-            valid = df.dropna(subset=[col_name, "2022_population"]).copy()
-            ratio = valid[col_name] / valid["2022_population"]
-            city_pop_y = valid[target_col] * ratio
-            rows.append(
-                {
-                    "date": pd.to_datetime(date_str),
-                    "Период": str(y),
-                    "Число записей": int(len(city_pop_y)),
-                    "Медиана цели": round(float(city_pop_y.median()), 2),
-                    "Среднее цели": round(float(city_pop_y.mean()), 2),
-                }
-            )
-        else:
-            rows.append(
-                {
-                    "date": pd.to_datetime(date_str),
-                    "Период": str(y),
-                    "Число записей": 0,
-                    "Медиана цели": np.nan,
-                    "Среднее цели": np.nan,
-                }
-            )
-
-    return pd.DataFrame(rows)
+    """Распределение последних обновлений по календарным месяцам."""
+    d = df.dropna(subset=["modified"]).set_index("modified")
+    result = d[target_col].resample("MS").agg(["size","median","mean"])
+    result.columns = ["Число записей","Медиана цели","Среднее цели"]
+    result["Период"] = result.index.strftime("%Y-%m")
+    return result.rename_axis("date").reset_index()
 
 
 def group_aggregates(df, group_col="continent", target_col="population", rare_threshold=0.01):
@@ -122,7 +95,7 @@ def group_aggregates(df, group_col="continent", target_col="population", rare_th
 
 
 def build_pivot_table(df, row_col="continent", col_col="capital_x", target_col="population"):
-    """Шаг 5: Построение сводной таблицы (строки — группа, столбцы — статус столицы, ячейка — медиана цели)."""
+    """Шаг 5: Построение сводной таблицы (строки — группа, столбцы — административный статус, ячейка — медиана цели)."""
     temp = df[[row_col, col_col, target_col]].copy()
     temp[row_col] = temp[row_col].astype(str)
     temp[col_col] = temp[col_col].fillna("not_capital").astype(str)
@@ -136,7 +109,7 @@ def build_pivot_table(df, row_col="continent", col_col="capital_x", target_col="
         observed=False,
     )
     cols_order = [c for c in ["primary", "admin", "minor", "not_capital"] if c in pivot_df.columns]
-    return pivot_df[cols_order].round(1)
+    return pivot_df[cols_order or list(pivot_df)].round(1)
 
 
 def detect_anomalies_iqr(series):
@@ -293,7 +266,7 @@ def generate_all_plots(df, plots_dir="plots"):
     df_box = df[["continent", "population"]].copy()
     df_box["continent"] = df_box["continent"].astype(str)
     df_box["group"] = df_box["continent"].apply(lambda x: "Прочие" if x in rare_groups else x)
-    order_groups = ["Asia", "South America", "Africa", "North America", "Europe", "Прочие"]
+    order_groups = sorted(df_box["group"].dropna().unique())
     data_by_grp = [df_box.loc[df_box["group"] == g, "population"].values / 1000.0 for g in order_groups]
 
     fig, ax = plt.subplots(figsize=(8, 4.5))
@@ -313,43 +286,11 @@ def generate_all_plots(df, plots_dir="plots"):
     plt.close(fig)
 
     # Рисунок 3: Ряд по датам (с сохранением пустых периодов)
-    ts_df = build_time_series(df)
-    fig, ax1 = plt.subplots(figsize=(8.5, 4.5))
-    x_idx = np.arange(len(ts_df))
-    bars = ax1.bar(x_idx, ts_df["Число записей"], width=0.55, color="#cbd5e8", label="Число записей (городов), шт.")
-    ax1.set_xlabel("Период (год переписи)")
-    ax1.set_ylabel("Число записей, шт.", color="#4a6fe3")
-    ax1.set_xticks(x_idx)
-    ax1.set_xticklabels(ts_df["Период"])
-    ax1.set_ylim(0, 62000)
-
-    for i, cnt in enumerate(ts_df["Число записей"]):
-        if cnt == 0:
-            ax1.text(i, 2000, "Пусто\n(0 зап.)", ha="center", va="bottom", fontsize=8, color="#b2182b", fontweight="bold")
-
-    ax2 = ax1.twinx()
-    ax2.plot(
-        x_idx,
-        ts_df["Медиана цели"] / 1000.0,
-        color="#d95f02",
-        marker="o",
-        linewidth=2.2,
-        markersize=7,
-        label="Медиана населения, тыс. чел.",
-    )
-    # Пунктиром покажем общую траекторию через пустые периоды для наглядности, но основная линия прерывается на NaN
-    valid_mask = ts_df["Медиана цели"].notna()
-    ax2.plot(
-        x_idx[valid_mask],
-        ts_df.loc[valid_mask, "Медиана цели"] / 1000.0,
-        color="#d95f02",
-        linestyle="--",
-        alpha=0.5,
-    )
-    ax2.set_ylabel("Медиана населения города, тыс. чел.", color="#d95f02")
-    ax2.set_ylim(8, 24)
-    ax1.set_title("Рис. 3. Динамика числа записей и медианы населения по периодам (1970–2022 гг.)")
-    ax1.grid(axis="y", alpha=0.25)
+    ts_df = build_time_series(df).set_index("date")
+    fig, axes = plt.subplots(2, 1, figsize=(8.5, 5), sharex=True)
+    ts_df["Число записей"].plot(ax=axes[0], ylabel="Записи")
+    ts_df["Медиана цели"].plot(ax=axes[1], ylabel="Жители", xlabel="Месяц")
+    axes[0].set_title("Населённые пункты по месяцу последнего обновления")
     fig.tight_layout()
     fig.savefig(os.path.join(plots_dir, "03_time_series.png"), dpi=150)
     plt.close(fig)
@@ -364,14 +305,14 @@ def generate_all_plots(df, plots_dir="plots"):
     ax.set_title("Рис. 4. Медианная численность населения города по континентам")
     ax.set_xlabel("Группа (континент, редкие < 1% объединены в «Прочие»)")
     ax.set_ylabel("Медиана населения города, тыс. чел.")
-    ax.set_ylim(0, 28)
+    ax.margins(y=0.15)
     ax.grid(axis="y", alpha=0.3)
     fig.tight_layout()
     fig.savefig(os.path.join(plots_dir, "04_group_bars.png"), dpi=150)
     plt.close(fig)
 
     # Рисунок 5: Тепловая карта сводной таблицы (с сохранением пустых ячеек NaN)
-    piv = build_pivot_table(df)
+    piv = df.pivot_table(index="continent",columns="administrative",values="population",aggfunc="median").rename(columns={0:"Прочие",1:"Адм. центры"}).astype(float)
     piv_thou = piv / 1000.0
     fig, ax = plt.subplots(figsize=(8, 4.8))
     cmap = plt.cm.YlOrRd.copy()
@@ -384,9 +325,9 @@ def generate_all_plots(df, plots_dir="plots"):
     ax.set_yticks(np.arange(len(piv.index)))
     ax.set_xticklabels(piv.columns)
     ax.set_yticklabels(piv.index)
-    ax.set_xlabel("Статус населённого пункта (capital_x)")
+    ax.set_xlabel("Тип населённого пункта")
     ax.set_ylabel("Группа (континент)")
-    ax.set_title("Рис. 5. Тепловая карта медианы населения (тыс. чел.): континент и статус столицы", fontsize=10.5)
+    ax.set_title("Рис. 5. Тепловая карта медианы населения (тыс. чел.): континент и административный статус", fontsize=10.5)
 
     for i in range(len(piv.index)):
         for j in range(len(piv.columns)):

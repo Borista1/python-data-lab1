@@ -250,3 +250,24 @@ def detect_outliers(df):
         outliers_3sigma,
     )
     return df
+
+
+def valid_places(chunk, fields):
+    d = chunk.rename(columns=fields)
+    for col in ["id", "lat", "lng", "population", "dem"]:
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+    d = d.loc[d.id.gt(0) & d.lat.between(-90, 90) & d.lng.between(-180, 180)
+              & d.name.str.strip().ne("")].drop_duplicates("id").copy()
+    return d
+
+
+def enrich_places(d, reference):
+    d["modified"] = pd.to_datetime(d.modified, errors="coerce")
+    d["population"] = d.population.where(d.population.ge(0)).astype("Int64")
+    d["dem"] = d.dem.mask(d.dem.eq(-9999)).astype("Int32")
+    d = d.join(reference, on="iso2", validate="many_to_one")
+    for col in ["area", "catalog_cities", "country_population"]:
+        d[col] = d[col].astype("Int64")
+    for col in ["country", "continent", "iso3"]:
+        d[col] = d[col].astype("string")
+    return d

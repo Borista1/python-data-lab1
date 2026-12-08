@@ -81,7 +81,7 @@ def benchmark_formats(csv_path):
 
     # 1. Читаем исходный CSV
     t0 = time.perf_counter()
-    df = read_csv_auto(csv_path)
+    df = pd.read_csv(csv_path,keep_default_na=False,low_memory=False)
     csv_read_time = time.perf_counter() - t0
     csv_size = os.path.getsize(csv_path) / (1024 * 1024)
     results.append(["CSV (исходный)", csv_size, 0.0, csv_read_time])
@@ -94,8 +94,6 @@ def benchmark_formats(csv_path):
     Path(config.INTERIM_PICKLE).parent.mkdir(parents=True, exist_ok=True)
 
     t0 = time.perf_counter()
-    df.to_pickle(config.INTERIM_PICKLE)
-    w_time = time.perf_counter() - t0
     df.to_pickle(config.INTERIM_PICKLE)
     w_time = time.perf_counter() - t0
 

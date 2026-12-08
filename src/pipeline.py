@@ -1,88 +1,125 @@
-# src/pipeline.py
-import os
+"""Потоковая сборка таблицы географических объектов из трёх CSV."""
+
 import argparse
-import logging
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import sqlite3
+
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from src import config
-from src.io_utils import read_csv_auto
-from src.cleaning import (
-    clean_column_names,
-    join_datasets,
-    convert_types,
-    replace_hidden_missing,
-    handle_missing_values,
-    remove_duplicates,
-    normalize_categories_and_text,
-    check_business_rules,
-    detect_outliers,
-)
+from src.cleaning import valid_places, enrich_places
+
+FIELDS = {
+    "geonameid": "id",
+    "name": "name",
+    "latitude": "lat",
+    "longitude": "lng",
+    "feature class": "feature_class",
+    "feature code": "feature_code",
+    "population": "population",
+    "country code": "iso2",
+    "modification date": "modified",
+    "dem": "dem",
+    "timezone": "timezone",
+}
 
 
-def setup_logging():
-    os.makedirs("logs", exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=[
-            logging.FileHandler(config.LOG_FILE, encoding="utf-8"),
-            logging.StreamHandler(),
-        ],
+def countries(cities_path, population_path):
+    cities = pd.read_csv(cities_path, sep=";", keep_default_na=False)
+    mapping = cities[["iso2", "iso3"]].drop_duplicates()
+    counts = cities.groupby("iso2").size().rename("catalog_cities")
+    pop = pd.read_csv(population_path, sep=";", keep_default_na=False).rename(
+        columns={
+            "CCA3": "iso3",
+            "Country/Territory": "country",
+            "Continent": "continent",
+            "Area (km²)": "area",
+            "2022 Population": "country_population",
+        }
+    )
+    return (
+        mapping.join(counts, on="iso2")
+        .merge(
+            pop[["iso3", "country", "continent", "area", "country_population"]],
+            on="iso3",
+            how="left",
+            validate="one_to_one",
+        )
+        .set_index("iso2")
     )
 
 
-def run_pipeline(cities_path, pop_path, output_path, sample=False):
-    log = logging.getLogger(__name__)
-    log.info("=== ЗАПУСК КОНВЕЙЕРА ОЧИСТКИ ДАННЫХ ===")
-
-    if not os.path.exists(cities_path):
-        raise FileNotFoundError(f"Файл не найден: {cities_path}")
-    if not os.path.exists(pop_path):
-        raise FileNotFoundError(f"Файл не найден: {pop_path}")
-
-    cities_df = read_csv_auto(cities_path)
-    pop_df = read_csv_auto(pop_path)
-
-    if sample:
-        cities_df = cities_df.head(5000)
-        log.info("Включен режим среза (--sample): взято 5000 строк")
-
-    initial_rows = len(cities_df)
-    log.info("Исходное число строк: %d", initial_rows)
-
-    # Применяем функции очистки по очереди
-    cities_df = clean_column_names(cities_df)
-    pop_df = clean_column_names(pop_df)
-
-    df = join_datasets(cities_df, pop_df)
-    df = convert_types(df)
-    df = replace_hidden_missing(df)
-    df = handle_missing_values(df)
-    df = remove_duplicates(df)
-    df = normalize_categories_and_text(df)
-    df = check_business_rules(df)
-    df = detect_outliers(df)
-
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    df.to_parquet(output_path, index=False)
-
-    final_rows = len(df)
-    lost_pct = (initial_rows - final_rows) / initial_rows * 100
-    log.info(
-        "=== ОЧИСТКА ЗАВЕРШЕНА: Было %d, Стало %d (Потеряно %.2f%%) ===",
-        initial_rows,
-        final_rows,
-        lost_pct,
+def run_pipeline(input_path, cities_path, pop_path, output_path, sample=False):
+    reference = countries(cities_path, pop_path)
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    total = retained = unmatched = 0
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        staged = Path(tmp) / "clean.parquet"
+        with closing(sqlite3.connect(Path(tmp) / "ids.db")) as seen:
+            seen.execute("CREATE TABLE ids (id INTEGER PRIMARY KEY)")
+            writer = None
+            try:
+                for chunk in pd.read_csv(
+                    input_path,
+                    chunksize=150_000,
+                    usecols=list(FIELDS),
+                    dtype=str,
+                    keep_default_na=False,
+                    nrows=5000 if sample else None,
+                ):
+                    total += len(chunk)
+                    d = valid_places(chunk, FIELDS)
+                    seen.execute("CREATE TEMP TABLE batch (id INTEGER PRIMARY KEY)")
+                    seen.executemany(
+                        "INSERT INTO batch VALUES (?)", ((int(x),) for x in d.id)
+                    )
+                    duplicates = [
+                        x[0]
+                        for x in seen.execute(
+                            "SELECT id FROM batch WHERE id IN (SELECT id FROM ids)"
+                        )
+                    ]
+                    d = d.loc[~d.id.isin(duplicates)].copy()
+                    seen.execute("INSERT OR IGNORE INTO ids SELECT id FROM batch")
+                    seen.execute("DROP TABLE batch")
+                    d = enrich_places(d, reference)
+                    unmatched += int(d.continent.isna().sum())
+                    table = pa.Table.from_pandas(d, preserve_index=False)
+                    if writer is None:
+                        writer = pq.ParquetWriter(
+                            staged, table.schema, compression="zstd"
+                        )
+                    writer.write_table(table)
+                    retained += len(d)
+            finally:
+                if writer:
+                    writer.close()
+        staged.replace(output)
+    print(
+        f"Исходных строк {total:,}; сохранено {retained:,}; без континента {unmatched:,}"
     )
-    log.info("Результат сохранен в %s", output_path)
-    return df
+    return total, retained, unmatched
 
 
 if __name__ == "__main__":
-    setup_logging()
-    parser = argparse.ArgumentParser(description="Конвейер очистки данных ЛР1")
-    parser.add_argument("--input", default=config.RAW_CITIES, help="Путь к исходному файлу")
-    parser.add_argument("--pop", default=config.RAW_POPULATION, help="Путь к справочнику стран")
-    parser.add_argument("--output", default=config.CLEAN_PARQUET, help="Путь к результату")
-    parser.add_argument("--sample", action="store_true", help="Запуск на небольшом срезе")
-
-    args = parser.parse_args()
-    run_pipeline(args.input, args.pop, args.output, sample=args.sample)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--input", default=config.RAW_GEONAMES)
+    p.add_argument("--cities", default=config.RAW_CITIES)
+    p.add_argument("--pop", default=config.RAW_POPULATION)
+    p.add_argument("--output")
+    p.add_argument("--sample", action="store_true")
+    args = p.parse_args()
+    run_pipeline(
+        args.input,
+        args.cities,
+        args.pop,
+        args.output
+        or ("data/interim/demo.parquet" if args.sample else config.CLEAN_PARQUET),
+        args.sample,
+    )
